@@ -1,25 +1,79 @@
 """
 G2 Category Scraper
-Scrapes product names and descriptions from a G2 category page.
+Scrapes product names and descriptions from any G2 category page.
 
-Requirements:
+Setup:
     pip install playwright beautifulsoup4 lxml
     python -m playwright install chromium
+
+Run:
+    python scraper.py
+    python scraper.py --url https://www.g2.com/categories/crm --out crm_products
+    python scraper.py --visible   # show browser window (useful for debugging)
 """
 
+import argparse
 import asyncio
 import csv
 import json
-import time
-from dataclasses import dataclass, asdict
+import random
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Optional
 
-from playwright.async_api import async_playwright, Page
+from playwright.async_api import BrowserContext, Page, async_playwright
 
+# ── defaults ──────────────────────────────────────────────────────────────────
+DEFAULT_URL = "https://www.g2.com/categories/contact-center"
+DEFAULT_OUT  = "g2_products"
 
-TARGET_URL = "https://www.g2.com/categories/contact-center"
-OUTPUT_CSV = "g2_products.csv"
-OUTPUT_JSON = "g2_products.json"
+# G2 CSS selectors (update here if G2 changes its markup)
+SELECTORS = {
+    # container for one product card
+    "card": [
+        "[data-testid='product-listing']",
+        ".product-listing",
+        "[class*='productListing']",
+        "li[class*='product']",
+    ],
+    # product name inside a card
+    "name": [
+        "[data-testid='product-name']",
+        ".product-listing__product-name a",
+        "h3 a",
+        "h4 a",
+        "[class*='productName'] a",
+        "[class*='product-name'] a",
+    ],
+    # short description inside a card
+    "description": [
+        "[data-testid='product-description']",
+        ".product-listing__description",
+        "p.ws-pw",
+        "[class*='productDescription']",
+        "[class*='product-description']",
+        "p[class*='description']",
+    ],
+    # link to the product page
+    "link": [
+        "a[href*='/products/'][href*='/reviews']",
+        "a[href*='/products/']",
+    ],
+    # "next page" button
+    "next_page": [
+        "a[aria-label='Next Page']",
+        "a[rel='next']",
+        "[data-testid='pagination-next']",
+        ".pagination__next a",
+        "li.next a",
+    ],
+    # wait-for selector after page load (confirms products rendered)
+    "ready": [
+        "[data-testid='product-listing']",
+        ".product-listing",
+    ],
+}
 
 
 @dataclass
@@ -29,98 +83,137 @@ class Product:
     url: Optional[str] = None
 
 
-async def scroll_to_bottom(page: Page) -> None:
-    """Scroll down gradually so lazy-loaded cards appear."""
-    prev_height = 0
-    for _ in range(30):
-        height = await page.evaluate("document.body.scrollHeight")
-        if height == prev_height:
-            break
-        prev_height = height
-        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.wait_for_timeout(1200)
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+async def first_match(page: Page, selectors: list[str]) -> Optional[object]:
+    for sel in selectors:
+        el = await page.query_selector(sel)
+        if el:
+            return el
+    return None
 
 
-async def extract_products(page: Page) -> list[Product]:
-    products = []
+async def query_all_matching(page_or_el, selectors: list[str]) -> list:
+    for sel in selectors:
+        els = await page_or_el.query_selector_all(sel)
+        if els:
+            return els
+    return []
 
-    # G2 product cards selector (as of 2025)
-    cards = await page.query_selector_all("[data-testid='product-listing']")
 
-    # Fallback: older selector pattern
-    if not cards:
-        cards = await page.query_selector_all(".product-listing")
+async def human_delay(min_ms: int = 800, max_ms: int = 2200) -> None:
+    await asyncio.sleep(random.uniform(min_ms, max_ms) / 1000)
+
+
+async def scroll_page(page: Page) -> None:
+    """Scroll gradually so lazy-loaded cards appear."""
+    prev = -1
+    stale = 0
+    while stale < 3:
+        h = await page.evaluate("document.body.scrollHeight")
+        if h == prev:
+            stale += 1
+        else:
+            stale = 0
+        prev = h
+        await page.evaluate("window.scrollBy(0, window.innerHeight * 0.8)")
+        await page.wait_for_timeout(random.randint(700, 1300))
+
+
+async def wait_for_products(page: Page, timeout: int = 20_000) -> bool:
+    for sel in SELECTORS["ready"]:
+        try:
+            await page.wait_for_selector(sel, timeout=timeout)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+# ── extraction ────────────────────────────────────────────────────────────────
+
+async def extract_from_page(page: Page) -> list[Product]:
+    cards = await query_all_matching(page, SELECTORS["card"])
+    products: list[Product] = []
 
     for card in cards:
-        # --- name ---
-        name_el = await card.query_selector(
-            "[data-testid='product-name'], "
-            ".product-listing__product-name a, "
-            "h3 a"
-        )
+        # name
+        name_el = await query_all_matching(card, SELECTORS["name"])
         if not name_el:
             continue
-        name = (await name_el.inner_text()).strip()
+        name = (await name_el[0].inner_text()).strip()
+        if not name:
+            continue
 
-        # --- description ---
-        desc_el = await card.query_selector(
-            "[data-testid='product-description'], "
-            ".product-listing__description, "
-            "p.ws-pw"
-        )
-        description = (await desc_el.inner_text()).strip() if desc_el else ""
+        # description
+        desc_els = await query_all_matching(card, SELECTORS["description"])
+        description = (await desc_els[0].inner_text()).strip() if desc_els else ""
 
-        # --- product page link ---
-        link_el = await card.query_selector("a[href*='/products/']")
-        url = await link_el.get_attribute("href") if link_el else None
-        if url and not url.startswith("http"):
-            url = "https://www.g2.com" + url
+        # url
+        link_els = await query_all_matching(card, SELECTORS["link"])
+        url = None
+        if link_els:
+            href = await link_els[0].get_attribute("href")
+            if href:
+                url = href if href.startswith("http") else "https://www.g2.com" + href
 
         products.append(Product(name=name, description=description, url=url))
 
     return products
 
 
-async def get_total_pages(page: Page) -> int:
-    """Try to read the total number of pages from pagination."""
-    try:
-        last_page_el = await page.query_selector(
-            "[data-testid='pagination-last'], "
-            ".pagination__last a, "
-            "a[aria-label='Last Page']"
-        )
-        if last_page_el:
-            text = await last_page_el.inner_text()
-            return int(text.strip())
+# ── pagination ────────────────────────────────────────────────────────────────
 
-        # fallback: find the highest page number link
-        page_links = await page.query_selector_all(
-            ".pagination a[data-page], "
-            "[data-testid='pagination'] a"
+async def get_next_page_url(page: Page) -> Optional[str]:
+    """Return the href of the 'Next' button, or None if last page."""
+    for sel in SELECTORS["next_page"]:
+        el = await page.query_selector(sel)
+        if el:
+            # make sure it's not disabled
+            disabled = await el.get_attribute("disabled")
+            aria_disabled = await el.get_attribute("aria-disabled")
+            if disabled is not None or aria_disabled == "true":
+                return None
+            href = await el.get_attribute("href")
+            if href:
+                return href if href.startswith("http") else "https://www.g2.com" + href
+    return None
+
+
+async def get_total_pages(page: Page) -> int:
+    """Try to read total page count from pagination controls."""
+    try:
+        # look for explicit page-number links and take the max
+        links = await page.query_selector_all(
+            ".pagination a, [data-testid='pagination'] a, [aria-label*='Page']"
         )
-        numbers = []
-        for el in page_links:
+        nums = []
+        for el in links:
             t = (await el.inner_text()).strip()
             if t.isdigit():
-                numbers.append(int(t))
-        if numbers:
-            return max(numbers)
+                nums.append(int(t))
+        if nums:
+            return max(nums)
     except Exception:
         pass
     return 1
 
 
-def page_url(base: str, page_num: int) -> str:
-    sep = "&" if "?" in base else "?"
-    return base if page_num == 1 else f"{base}{sep}page={page_num}"
+# ── main scrape loop ──────────────────────────────────────────────────────────
 
+async def scrape(
+    url: str,
+    out_stem: str,
+    headless: bool = True,
+    max_pages: Optional[int] = None,
+) -> list[Product]:
 
-async def scrape(headless: bool = True) -> list[Product]:
     all_products: list[Product] = []
+    visited: set[str] = set()
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=headless)
-        context = await browser.new_context(
+        context: BrowserContext = await browser.new_context(
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -128,77 +221,113 @@ async def scrape(headless: bool = True) -> list[Product]:
             ),
             viewport={"width": 1440, "height": 900},
             locale="en-US",
+            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
         )
 
-        page = await context.new_page()
-
-        # Block unnecessary resources to speed things up
-        await page.route(
-            "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,mp4}",
+        # block images/fonts to speed up loading
+        await context.route(
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,woff,woff2,ttf,otf,mp4,mp3}",
             lambda r: r.abort(),
         )
 
-        print(f"Opening {TARGET_URL} ...")
-        await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60_000)
+        page = await context.new_page()
+        current_url = url
+        page_num = 0
 
-        # Wait for product cards to render
-        await page.wait_for_timeout(3000)
-        await scroll_to_bottom(page)
+        while current_url and current_url not in visited:
+            if max_pages and page_num >= max_pages:
+                print(f"Reached max_pages limit ({max_pages}), stopping.")
+                break
 
-        total = await get_total_pages(page)
-        print(f"Total pages: {total}")
+            page_num += 1
+            visited.add(current_url)
+            print(f"\n[Page {page_num}] {current_url}")
 
-        products = await extract_products(page)
-        all_products.extend(products)
-        print(f"Page 1 — {len(products)} products found")
+            try:
+                await page.goto(current_url, wait_until="domcontentloaded", timeout=60_000)
+            except Exception as e:
+                print(f"  Navigation error: {e}")
+                break
 
-        for pg in range(2, total + 1):
-            url = page_url(TARGET_URL, pg)
-            print(f"Opening page {pg}: {url}")
-            await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-            await page.wait_for_timeout(2500)
-            await scroll_to_bottom(page)
+            # wait for product cards to render
+            rendered = await wait_for_products(page)
+            if not rendered:
+                print("  Products did not render — page may require JS or show a captcha.")
+                # save screenshot for debugging
+                await page.screenshot(path=f"debug_page{page_num}.png")
+                print(f"  Screenshot saved: debug_page{page_num}.png")
+                break
 
-            products = await extract_products(page)
+            await scroll_page(page)
+
+            products = await extract_from_page(page)
+            print(f"  Extracted {len(products)} products")
             all_products.extend(products)
-            print(f"Page {pg} — {len(products)} products found")
 
-            time.sleep(1)  # polite delay between pages
+            # auto-save after every page so data isn't lost on errors
+            save_results(all_products, out_stem, silent=True)
+
+            next_url = await get_next_page_url(page)
+            if next_url:
+                await human_delay(1500, 3000)  # polite delay between pages
+            current_url = next_url
 
         await browser.close()
 
     return all_products
 
 
-def save_results(products: list[Product]) -> None:
-    # CSV
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
+# ── output ────────────────────────────────────────────────────────────────────
+
+def save_results(products: list[Product], stem: str, silent: bool = False) -> None:
+    csv_path = f"{stem}.csv"
+    json_path = f"{stem}.json"
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["name", "description", "url"])
         writer.writeheader()
         writer.writerows(asdict(p) for p in products)
-    print(f"Saved {len(products)} rows → {OUTPUT_CSV}")
 
-    # JSON
-    with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump([asdict(p) for p in products], f, ensure_ascii=False, indent=2)
-    print(f"Saved {len(products)} rows → {OUTPUT_JSON}")
 
+    if not silent:
+        print(f"\nSaved {len(products)} products → {csv_path}, {json_path}")
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
 
 async def main() -> None:
-    products = await scrape(headless=True)
+    parser = argparse.ArgumentParser(description="Scrape G2 category page")
+    parser.add_argument("--url",     default=DEFAULT_URL, help="G2 category URL")
+    parser.add_argument("--out",     default=DEFAULT_OUT, help="Output file stem (no extension)")
+    parser.add_argument("--pages",   type=int, default=None, help="Max pages to scrape (default: all)")
+    parser.add_argument("--visible", action="store_true", help="Show browser window")
+    args = parser.parse_args()
+
+    print(f"Scraping: {args.url}")
+    products = await scrape(
+        url=args.url,
+        out_stem=args.out,
+        headless=not args.visible,
+        max_pages=args.pages,
+    )
 
     if not products:
         print(
-            "\nNo products extracted. G2 may have changed its HTML structure.\n"
-            "Try running with headless=False to inspect the page manually:\n"
-            "  products = await scrape(headless=False)"
+            "\nNo products found. Possible reasons:\n"
+            "  1. G2 showed a captcha — run with --visible to check\n"
+            "  2. HTML structure changed — inspect debug_page1.png\n"
+            "  3. Network/firewall issue"
         )
-        return
+        sys.exit(1)
 
-    save_results(products)
-    print("\nSample results:")
-    for p in products[:3]:
-        print(f"  {p.name!r}: {p.description[:80]}...")
+    save_results(products, args.out)
+
+    print(f"\nSample (first 5):")
+    for p in products[:5]:
+        desc = p.description[:80] + "..." if len(p.description) > 80 else p.description
+        print(f"  [{p.name}] {desc}")
 
 
 if __name__ == "__main__":
